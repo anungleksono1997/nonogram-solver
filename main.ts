@@ -21,8 +21,24 @@ const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 // The second number is the probing allowance, on its own work context: the
 // 40-50 tier needs a full root probe (tens of thousands of line solves) to
 // settle, while the 60-70 tier's probe gate settles nothing and skips it.
+// The 60-70 tier gets a SMALL old-path budget on purpose: line solving,
+// probing and placement branching see nothing there (10^8+ placements a
+// line), so the old path only gets propagate (2.000 line solves is enough
+// for an easy puzzle to converge) before belief propagation + repair takes
+// over. The repair work itself is accounted set-wide (shared.repairWork,
+// capped at repairBudget) with a per-puzzle reserve (shared.bigLeft x
+// reserveEach), so one resistant puzzle cannot eat the whole set's budget
+// and starve a later, easily solvable one.
 const BUDGET = (cells) =>
-  cells <= 900 ? [40000, 30000] : cells <= 2600 ? [80000, 150000] : [80000, 40000];
+  cells <= 900 ? [40000, 30000] : cells <= 2600 ? [80000, 150000] : [2000, 0];
+
+const ids = readdirSync(I).sort();
+let bigCount = 0;
+for (const id of ids) {
+  const [w, h] = readFileSync(join(I, id, 'puzzle.txt'), 'utf8').split('\n')[0].split(' ').map(Number);
+  if (w * h > 2600) bigCount++;
+}
+const shared = { repairWork: 0, repairBudget: 800000, bigLeft: bigCount, reserveEach: 150000 };
 
 function readPuzzle(text) {
   const lines = text.trim().split('\n');
@@ -43,10 +59,10 @@ function gridText(puzzle, grid) {
   return out.join('\n') + '\n';
 }
 
-for (const id of readdirSync(I).sort()) {
+for (const id of ids) {
   const puzzle = readPuzzle(readFileSync(join(I, id, 'puzzle.txt'), 'utf8'));
   const [searchBudget, probeBudget] = BUDGET(puzzle.width * puzzle.height);
-  const { grid } = solvePuzzle(puzzle, searchBudget, probeBudget);
+  const { grid } = solvePuzzle(puzzle, searchBudget, probeBudget, shared);
   mkdirSync(join(O, id), { recursive: true });
   writeFileSync(join(O, id, 'solution.txt'), gridText(puzzle, grid));
 }
