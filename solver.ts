@@ -564,14 +564,14 @@ export function lineEnergy(line, clue) {
 // is returned with its total energy (the sum of the min-flip energies of
 // every row and column; 0 is a solution). Deterministic: fixed iteration
 // count, no RNG, no clock.
-export function beliefPropagation(puzzle, iters, damp) {
+export function beliefPropagation(puzzle, iters, damp, clamp = 6) {
   const { width: W, height: H, rows, cols } = puzzle;
   const msgR = new Float64Array(W * H); // row -> cell log-odds, [y * W + x]
   const msgC = new Float64Array(W * H); // column -> cell log-odds, [x * H + y]
   const marg = new Float64Array(Math.max(W, H));
   const logW = new Float64Array(Math.max(W, H));
   const clampM = (m) => (m < 0.001 ? 0.001 : m > 0.999 ? 0.999 : m);
-  const clamp6 = (v) => (v > 6 ? 6 : v < -6 ? -6 : v);
+  const clampC = (v) => (v > clamp ? clamp : v < -clamp ? -clamp : v);
   for (let it = 0; it < iters; it++) {
     for (let y = 0; y < H; y++) {
       for (let x = 0; x < W; x++) logW[x] = msgC[x * H + y];
@@ -579,7 +579,7 @@ export function beliefPropagation(puzzle, iters, damp) {
       for (let x = 0; x < W; x++) {
         const m = clampM(marg[x]);
         const lo = Math.log(m / (1 - m)) - msgC[x * H + y];
-        msgR[y * W + x] = damp * msgR[y * W + x] + (1 - damp) * clamp6(lo);
+        msgR[y * W + x] = damp * msgR[y * W + x] + (1 - damp) * clampC(lo);
       }
     }
     for (let x = 0; x < W; x++) {
@@ -588,7 +588,7 @@ export function beliefPropagation(puzzle, iters, damp) {
       for (let y = 0; y < H; y++) {
         const m = clampM(marg[y]);
         const lo = Math.log(m / (1 - m)) - msgR[y * W + x];
-        msgC[x * H + y] = damp * msgC[x * H + y] + (1 - damp) * clamp6(lo);
+        msgC[x * H + y] = damp * msgC[x * H + y] + (1 - damp) * clampC(lo);
       }
     }
   }
@@ -1283,10 +1283,41 @@ export function solvePuzzle(puzzle, budget, probeBudget = 0, shared = null) {
     // minority of resistant puzzles; without the gate a set with two
     // resistant puzzles would burn the whole wall on attempts that fail.
     // decimateSolve returns a verified solution or null.
+    let decAttempted = false;
     if (isBig && shared && shared.decimateLeft > 0) {
       shared.decimateLeft--;
+      decAttempted = true;
       const dec = decimateSolve(puzzle);
       if (dec) return { grid: dec, solved: true, work: ctx.work, probeWork: ctx.probeWork ?? 0, nodes: ctx.nodes };
+    }
+    // v4: long BP (research finding), the LAST stage for big puzzles
+    // still unsolved. 160 iterations with a wider message clamp (10)
+    // lets BP settle further on resistant puzzles — gen4/i010 goes
+    // 230 -> 56 and its repair then solves (attempt A, 215ms). 160
+    // (not 200) was validated: BP120 reaches only E=72 on gen4/i010
+    // and its repair FAILS, while BP160 reaches E=56 and solves; 200
+    // gives E=52 but costs ~20% more time for no extra win. Order vs
+    // decimation: decimation runs FIRST because it already solves
+    // gen2/i010, so long BP never pays for that puzzle. Long BP runs
+    // only when decimation was NOT attempted on this puzzle: in all
+    // observed data the two finishers solve DISJOINT puzzles, and
+    // whenever decimation failed on a puzzle, long BP failed on that
+    // same puzzle too (gen3/i009, gen4/i009) — while the one long-BP
+    // win (gen4/i010) is exactly the puzzle decimation never got to
+    // (gate spent on i009). Skipping the redundant long-BP run keeps
+    // a two-resistant-puzzle set under the 50s CPU budget.
+    // Gated on energy <= 80: a far-off long-BP grid (gen3/i009 stays
+    // at 178-186) never repaired in testing, so skip the repair and
+    // save the budget. Halo caps are zero: the winning solve came from
+    // attempt A, and failed halo attempts are the expensive ones.
+    // Only big puzzles, and only after BP60+retry and decimation.
+    if (isBig && !decAttempted) {
+      const bpLong = beliefPropagation(puzzle, 160, 0.5, 10);
+      if (bpLong.energy <= 80) {
+        const longCaps = { a: 50000, c: 50000, d1: 0, d2: 0 };
+        const rep2 = destroyAndRepair(puzzle, bpLong.grid, longCaps, shared);
+        if (rep2) return { grid: rep2, solved: true, work: ctx.work, probeWork: ctx.probeWork ?? 0, nodes: ctx.nodes };
+      }
     }
   }
   return { grid, solved: false, work: ctx.work, probeWork: ctx.probeWork ?? 0, nodes: ctx.nodes };
