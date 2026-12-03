@@ -608,6 +608,217 @@ export function beliefPropagation(puzzle, iters, damp) {
   return { grid, energy };
 }
 
+// ------------------------------------------------- reinforced belief prop
+// beliefProp(puzzle, opts): belief propagation with two additions over
+// beliefPropagation above. (1) Reinforcement: the outgoing message gets
+// gamma * (the cell's current total belief) added, with gamma ramping
+// linearly 0 -> gammaMax over the iterations; this breaks the symmetry
+// that keeps plain BP hovering at high energy on the 60-70 tier (plain
+// BP(60, 0.5) argmax energy ~200 on the worst puzzle, reinforced BP at
+// gamma 0.2 / 100 iters / damp 0.3 reaches 6-24). (2) Fixed cells: opts.
+// fixed is an Int8Array grid; cells set there are held at a strong field
+// of +/-20 so the line DPs condition on them. Returns { grid, energy,
+// belief } where belief is the per-cell log-odds. Deterministic: fixed
+// iteration count, no RNG, no clock.
+export function beliefProp(puzzle, opts = {}) {
+  const { width: W, height: H, rows, cols } = puzzle;
+  const iters = opts.iters ?? 60;
+  const damp = opts.damp ?? 0.5;
+  const clamp = opts.clamp ?? 6;
+  const gammaMax = opts.gammaMax ?? 0;
+  const fixed = opts.fixed ?? null;
+  const msgR = new Float64Array(W * H);
+  const msgC = new Float64Array(W * H);
+  const marg = new Float64Array(Math.max(W, H));
+  const logW = new Float64Array(Math.max(W, H));
+  const clampM = (m) => (m < 0.001 ? 0.001 : m > 0.999 ? 0.999 : m);
+  const clampC = (v) => (v > clamp ? clamp : v < -clamp ? -clamp : v);
+  const isFixed = (c) => fixed !== null && fixed[c] !== UNKNOWN;
+  const fixedVal = (c) => (fixed[c] === FILLED ? 20 : -20);
+  for (let it = 0; it < iters; it++) {
+    const gamma = gammaMax * (it + 1) / iters;
+    for (let y = 0; y < H; y++) {
+      for (let x = 0; x < W; x++) {
+        const c = y * W + x;
+        logW[x] = isFixed(c) ? fixedVal(c) : msgC[x * H + y];
+      }
+      if (!weightedMarginals(W, rows[y], logW, marg)) continue;
+      for (let x = 0; x < W; x++) {
+        const c = y * W + x;
+        if (isFixed(c)) { msgR[c] = fixedVal(c); continue; }
+        const m = clampM(marg[x]);
+        const lo = Math.log(m / (1 - m)) - msgC[x * H + y];
+        const bOld = msgR[c] + msgC[x * H + y];
+        msgR[c] = damp * msgR[c] + (1 - damp) * clampC(lo + gamma * bOld);
+      }
+    }
+    for (let x = 0; x < W; x++) {
+      for (let y = 0; y < H; y++) {
+        const c = y * W + x;
+        logW[y] = isFixed(c) ? fixedVal(c) : msgR[c];
+      }
+      if (!weightedMarginals(H, cols[x], logW, marg)) continue;
+      for (let y = 0; y < H; y++) {
+        const c = y * W + x;
+        if (isFixed(c)) { msgC[x * H + y] = fixedVal(c); continue; }
+        const m = clampM(marg[y]);
+        const lo = Math.log(m / (1 - m)) - msgR[c];
+        const bOld = msgR[c] + msgC[x * H + y];
+        msgC[x * H + y] = damp * msgC[x * H + y] + (1 - damp) * clampC(lo + gamma * bOld);
+      }
+    }
+  }
+  const grid = new Int8Array(W * H);
+  const belief = new Float64Array(W * H);
+  for (let y = 0; y < H; y++) {
+    for (let x = 0; x < W; x++) {
+      const c = y * W + x;
+      const b = msgR[c] + msgC[x * H + y];
+      belief[c] = b;
+      grid[c] = b > 0 ? FILLED : EMPTY;
+    }
+  }
+  let energy = 0;
+  for (let y = 0; y < H; y++) energy += lineEnergy(grid.subarray(y * W, (y + 1) * W), rows[y]);
+  const colLine = new Int8Array(H);
+  for (let x = 0; x < W; x++) {
+    for (let y = 0; y < H; y++) colLine[y] = grid[y * W + x];
+    energy += lineEnergy(colLine, cols[x]);
+  }
+  return { grid, energy, belief };
+}
+
+// ------------------------------------------- stepwise propagation (v3)
+// propagateFirstFail(puzzle, grid, ctx): propagation that reports the
+// FIRST line that fails, instead of only 'contradiction'. It mirrors
+// propagate() exactly (same order, same work counting), so a 'stuck' here
+// means propagate() would also be stuck rather than contradicting. Used
+// by the decimation finisher to test whether a batch of cells can be
+// added to the fixed set without breaking consistency.
+export function propagateFirstFail(puzzle, grid, ctx) {
+  const { width: W, height: H, rows, cols } = puzzle;
+  const rowBuf = new Int8Array(W);
+  const rowOut = new Int8Array(W);
+  const colBuf = new Int8Array(H);
+  const colOut = new Int8Array(H);
+  const rowDirty = new Uint8Array(H).fill(1);
+  const colDirty = new Uint8Array(W).fill(1);
+  for (let more = true; more; ) {
+    more = false;
+    for (let y = 0; y < H; y++) {
+      if (!rowDirty[y]) continue;
+      rowDirty[y] = 0;
+      let unknown = 0;
+      for (let x = 0; x < W; x++) {
+        rowBuf[x] = grid[y * W + x];
+        if (rowBuf[x] === UNKNOWN) unknown++;
+      }
+      if (unknown === 0) continue;
+      if (++ctx.work > ctx.budget) return { status: 'stuck', line: null };
+      if (!solveLine(rowBuf, rows[y], rowOut)) return { status: 'contradiction', line: { isRow: true, index: y } };
+      for (let x = 0; x < W; x++) {
+        if (rowOut[x] !== rowBuf[x]) {
+          grid[y * W + x] = rowOut[x];
+          colDirty[x] = 1;
+          more = true;
+        }
+      }
+    }
+    for (let x = 0; x < W; x++) {
+      if (!colDirty[x]) continue;
+      colDirty[x] = 0;
+      let unknown = 0;
+      for (let y = 0; y < H; y++) {
+        colBuf[y] = grid[y * W + x];
+        if (colBuf[y] === UNKNOWN) unknown++;
+      }
+      if (unknown === 0) continue;
+      if (++ctx.work > ctx.budget) return { status: 'stuck', line: null };
+      if (!solveLine(colBuf, cols[x], colOut)) return { status: 'contradiction', line: { isRow: false, index: x } };
+      for (let y = 0; y < H; y++) {
+        if (colOut[y] !== colBuf[y]) {
+          grid[y * W + x] = colOut[y];
+          rowDirty[y] = 1;
+          more = true;
+        }
+      }
+    }
+  }
+  for (let i = 0; i < grid.length; i++) if (grid[i] === UNKNOWN) return { status: 'stuck', line: null };
+  return { status: verify(puzzle, grid) ? 'solved' : 'contradiction', line: null };
+}
+
+// --------------------------------------------------- decimation finisher
+// decimateSolve(puzzle): consistency-maintaining decimation, the v3
+// finisher for big puzzles the BP+repair path cannot crack. It grows a
+// partial assignment that is ALWAYS propagation-consistent: each round
+// runs reinforced BP with the fixed cells as a strong field, then adds
+// the most confident batch in small groups, checking propagation after
+// each group; a group that breaks consistency is BLOCKED (left for the
+// exact search) instead of breaking the batch, and no previously fixed
+// cell is ever unfixed. Cells propagation settles are adopted (they are
+// forced). When few cells remain, the exact search finishes. The key
+// property: unlike freezing a BP argmax (whose frozen set is jointly
+// inconsistent on the resistant puzzles — the exact search contradicts
+// at its root), the fixed set here is consistent by construction, so the
+// exact search can complete it. Validated config: gamma 0.2, 30 BP iters,
+// batch 200, groups of 10, stop when <=600 unblocked cells remain, final
+// search budget 50000. Solved gen2-i010 (the one resistant puzzle it was
+// validated on) in ~10s; the other three resistant puzzles still fail
+// (their fixed sets carry poison propagation cannot see), so this is a
+// fallback, not a cure-all. Deterministic: fixed iteration counts and
+// work budgets, no RNG, no clock.
+export function decimateSolve(puzzle) {
+  const { width: W, height: H } = puzzle;
+  const N = W * H;
+  const fixed = new Int8Array(N);
+  const blocked = new Uint8Array(N);
+  const GROUP = 10;
+  const BATCH = 200;
+  const STOP_REMAINING = 600;
+  const FINAL_SEARCH_BUDGET = 50000;
+  let solved = null;
+  for (let round = 0; round < 40; round++) {
+    const bp = beliefProp(puzzle, { iters: 30, damp: 0.3, gammaMax: 0.2, fixed });
+    let remaining = 0;
+    for (let i = 0; i < N; i++) if (!fixed[i] && !blocked[i]) remaining++;
+    if (bp.energy === 0 && verify(puzzle, bp.grid)) { solved = bp.grid; break; }
+    if (remaining === 0) break;
+    if (remaining <= STOP_REMAINING) break;
+    const cand = [];
+    for (let i = 0; i < N; i++) if (!fixed[i] && !blocked[i]) cand.push(i);
+    cand.sort((a, b) => Math.abs(bp.belief[b]) - Math.abs(bp.belief[a]));
+    const batch = cand.slice(0, Math.min(BATCH, cand.length));
+    for (let gi = 0; gi < batch.length && !solved; gi += GROUP) {
+      const group = batch.slice(gi, gi + GROUP);
+      const before = fixed.slice();
+      for (const c of group) fixed[c] = bp.grid[c];
+      const copy = fixed.slice();
+      const ctx = { work: 0, budget: 100000, nodes: 0 };
+      const r = propagateFirstFail(puzzle, copy, ctx);
+      if (r.status === 'solved') { solved = copy; break; }
+      if (r.status === 'stuck') {
+        fixed.set(copy);
+      } else {
+        fixed.set(before);
+        for (const c of group) blocked[c] = 1;
+      }
+    }
+    if (solved) break;
+    let rem2 = 0;
+    for (let i = 0; i < N; i++) if (!fixed[i]) rem2++;
+    if (rem2 <= 300) break;
+  }
+  if (!solved) {
+    const g = fixed.slice();
+    const ctx = { work: 0, budget: FINAL_SEARCH_BUDGET, nodes: 0, probeWorks: false, noProbe: true };
+    const res = search(puzzle, g, ctx, null, null, 0);
+    if (res && verify(puzzle, res)) solved = res;
+  }
+  if (solved && !verify(puzzle, solved)) solved = null;
+  return solved;
+}
+
 // -------------------------------------------------------- destroy & repair
 // destroyAndRepair(puzzle, argmax, caps, shared): complete the BP argmax
 // grid with the exact solver by destroying (un-setting) the lines that
@@ -1066,6 +1277,17 @@ export function solvePuzzle(puzzle, budget, probeBudget = 0, shared = null) {
       repaired = destroyAndRepair(puzzle, bp2.grid, caps, shared);
     }
     if (repaired) return { grid: repaired, solved: true, work: ctx.work, probeWork: ctx.probeWork ?? 0, nodes: ctx.nodes };
+    // v3 fallback for big puzzles the BP+repair path cannot crack:
+    // consistency-maintaining decimation. Gated to one puzzle per set
+    // (shared.decimateLeft) because it costs ~10s and only solves a
+    // minority of resistant puzzles; without the gate a set with two
+    // resistant puzzles would burn the whole wall on attempts that fail.
+    // decimateSolve returns a verified solution or null.
+    if (isBig && shared && shared.decimateLeft > 0) {
+      shared.decimateLeft--;
+      const dec = decimateSolve(puzzle);
+      if (dec) return { grid: dec, solved: true, work: ctx.work, probeWork: ctx.probeWork ?? 0, nodes: ctx.nodes };
+    }
   }
   return { grid, solved: false, work: ctx.work, probeWork: ctx.probeWork ?? 0, nodes: ctx.nodes };
 }

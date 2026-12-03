@@ -38,7 +38,7 @@ for (const id of ids) {
   const [w, h] = readFileSync(join(I, id, 'puzzle.txt'), 'utf8').split('\n')[0].split(' ').map(Number);
   if (w * h > 2600) bigCount++;
 }
-const shared = { repairWork: 0, repairBudget: 800000, bigLeft: bigCount, reserveEach: 150000 };
+const shared = { repairWork: 0, repairBudget: 800000, bigLeft: bigCount, reserveEach: 150000, decimateLeft: 1 };
 
 function readPuzzle(text) {
   const lines = text.trim().split('\n');
